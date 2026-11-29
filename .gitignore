@@ -7,3 +7,10 @@ __pycache__/
 .venv/
 htmlcov/
 
+# Local coverage reports
+.coverage.*
+coverage.xml
+
+# Local Home Assistant data and secrets
+.storage/
+.env

@@ -11,6 +11,7 @@ import voluptuous as vol
 from homeassistant.components.mqtt.models import ReceiveMessage
 from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers.update_coordinator import UpdateFailed
+from pytest_homeassistant_custom_component.common import MockConfigEntry
 
 from custom_components.scsgate import ScsGateRuntimeData, _async_register_services
 from custom_components.scsgate.bus_monitor import BusMonitor
@@ -49,19 +50,29 @@ def test_config_flow_rejects_public_or_unresolved_hosts(host: str) -> None:
 async def test_coordinator_reads_status_and_preserves_result(hass) -> None:
     status = GatewayStatus(host="192.168.1.20", mac="AA:BB")
     client = SimpleNamespace(async_get_status=AsyncMock(return_value=status))
-    entry = SimpleNamespace(
-        options={}, entry_id="entry", unique_id="AA:BB", data={"host": "192.168.1.20"}
+    entry = MockConfigEntry(
+        domain=DOMAIN,
+        options={},
+        entry_id="entry",
+        unique_id="AA:BB",
+        data={"host": "192.168.1.20"},
     )
     coordinator = ScsGateCoordinator(hass, client, entry)
 
+    assert coordinator.config_entry is entry
+    assert entry._on_unload == [coordinator.async_shutdown]
     assert await coordinator._async_update_data() is status
     client.async_get_status.assert_awaited_once()
 
 
 async def test_coordinator_turns_transport_failure_into_update_failed(hass) -> None:
     client = SimpleNamespace(async_get_status=AsyncMock(side_effect=OSError("offline")))
-    entry = SimpleNamespace(
-        options={}, entry_id="entry", unique_id=None, data={"host": "192.168.1.20"}
+    entry = MockConfigEntry(
+        domain=DOMAIN,
+        options={},
+        entry_id="entry",
+        unique_id=None,
+        data={"host": "192.168.1.20"},
     )
     coordinator = ScsGateCoordinator(hass, client, entry)
 

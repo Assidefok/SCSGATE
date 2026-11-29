@@ -117,6 +117,44 @@ def _format_inventory_lines(rows: list[Any]) -> str:
     )
 
 
+def _status_placeholders(status: Any, poll_success: bool | None) -> dict[str, str]:
+    """Expose only useful, non-identifying gateway health fields."""
+    values = {
+        name: _field(status, name)
+        for name in (
+            "firmware_esp",
+            "firmware_pic",
+            "rssi",
+            "mqtt_connected",
+            "device_count",
+        )
+    }
+    return {
+        "firmware_esp": _safe_device_name(str(values["firmware_esp"]))
+        if values["firmware_esp"] is not None
+        else "—",
+        "firmware_pic": _safe_device_name(str(values["firmware_pic"]))
+        if values["firmware_pic"] is not None
+        else "—",
+        "rssi": f"{values['rssi']} dBm" if values["rssi"] is not None else "—",
+        "mqtt_connected": (
+            str(values["mqtt_connected"]).lower()
+            if isinstance(values["mqtt_connected"], bool)
+            else "—"
+        ),
+        "device_count": str(values["device_count"])
+        if values["device_count"] is not None
+        else "—",
+        "poll_status": (
+            "true"
+            if poll_success is True
+            else "false"
+            if poll_success is False
+            else "unknown"
+        ),
+    }
+
+
 class ScsGateConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
     """Configure one local, unauthenticated SCSGATE."""
 
@@ -287,17 +325,32 @@ class ScsGateOptionsFlow(config_entries.OptionsFlow):
     async def async_step_status(
         self, user_input: dict[str, Any] | None = None
     ) -> FlowResult:
-        errors: dict[str, str] = {}
         if user_input is not None:
-            try:
-                await self._status()
-                return self._finish()
-            except (GatewayConnectionError, GatewayResponseError):
-                errors["base"] = "cannot_connect"
+            runtime = self.hass.data.get(DOMAIN, {}).get(self.config_entry.entry_id)
+            coordinator = getattr(runtime, "coordinator", None)
+            return await self.async_step_status_results(
+                status=getattr(coordinator, "data", None),
+                poll_success=getattr(coordinator, "last_update_success", None),
+            )
         return self.async_show_form(
             step_id="status",
             data_schema=vol.Schema({vol.Required("refresh", default=True): bool}),
-            errors=errors,
+        )
+
+    async def async_step_status_results(
+        self,
+        user_input: dict[str, Any] | None = None,
+        *,
+        status: Any = None,
+        poll_success: bool | None = None,
+    ) -> FlowResult:
+        """Close the read-only status result."""
+        if user_input is not None:
+            return self._finish()
+        return self.async_show_form(
+            step_id="status_results",
+            data_schema=vol.Schema({vol.Required("done", default=True): bool}),
+            description_placeholders=_status_placeholders(status, poll_success),
         )
 
     async def async_step_devices(
@@ -444,17 +497,20 @@ class ScsGateOptionsFlow(config_entries.OptionsFlow):
             if action == "add":
                 return await self.async_step_guided_census()
             if action == "repair":
+                if manager is None:
+                    return self._device_manager_form([], "manager_unavailable")
                 return await self.async_step_repair_preview()
             if action == "done":
                 return self._finish()
-            if manager is not None:
-                try:
-                    await manager.async_sync("options_manual")
-                except Exception:
-                    return self._device_manager_form(
-                        manager.inventory, "cannot_connect"
-                    )
-        return self._device_manager_form(manager.inventory if manager else [])
+            if manager is None:
+                return self._device_manager_form([], "manager_unavailable")
+            try:
+                await manager.async_sync("options_manual")
+            except Exception:
+                return self._device_manager_form(manager.inventory, "cannot_connect")
+        if manager is None:
+            return self._device_manager_form([], "manager_unavailable")
+        return self._device_manager_form(manager.inventory)
 
     def _device_manager_form(
         self, rows: list[Any], error: str | None = None
@@ -463,9 +519,15 @@ class ScsGateOptionsFlow(config_entries.OptionsFlow):
             step_id="device_manager",
             data_schema=vol.Schema(
                 {
-                    vol.Required("action", default="sync"): selector.SelectSelector(
+                    vol.Required("action", default="done"): selector.SelectSelector(
                         selector.SelectSelectorConfig(
-                            options=["sync", "manage", "add", "repair", "done"],
+                            options=[
+                                "sync",
+                                "manage",
+                                "add",
+                                "repair",
+                                "done",
+                            ],
                             translation_key="device_manager_action",
                         )
                     )
@@ -484,7 +546,9 @@ class ScsGateOptionsFlow(config_entries.OptionsFlow):
         """Preview and run repair after the user confirms a backup exists."""
         runtime = self.hass.data.get(DOMAIN, {}).get(self.config_entry.entry_id)
         manager = getattr(runtime, "device_manager", None)
-        candidates = manager.repair_candidates if manager is not None else []
+        if manager is None:
+            return self._device_manager_form([], "manager_unavailable")
+        candidates = manager.repair_candidates
         fields: dict[vol.Marker, Any] = {
             vol.Required("backup_confirmed", default=False): vol.In([True]),
             vol.Required("confirm", default=False): vol.In([True]),
@@ -494,11 +558,10 @@ class ScsGateOptionsFlow(config_entries.OptionsFlow):
         schema = vol.Schema(fields)
         if user_input is not None:
             try:
-                if manager is not None:
-                    if "stale_topic" in user_input:
-                        await manager.async_clear_stale_topic(user_input["stale_topic"])
-                    else:
-                        await manager.async_sync("guided_repair")
+                if "stale_topic" in user_input:
+                    await manager.async_clear_stale_topic(user_input["stale_topic"])
+                else:
+                    await manager.async_sync("guided_repair")
             except Exception:
                 return self.async_show_form(
                     step_id="repair_preview",

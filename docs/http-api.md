@@ -2,19 +2,21 @@
 
 ## v0.4 Device Manager boundary
 
-Device Manager adds no arbitrary HTTP calls. It reads the existing
-`/mqttdevices` table through the fixed query route below, then reconciles MQTT
+Device Manager adds no arbitrary HTTP calls. Its display reads the cached
+`/mqttdevices` table. Sync queries the fixed route below and reconciles MQTT
 Discovery through Home Assistant's configured broker. Periodic checks use the
-same safe query. Stale Discovery cleanup is an explicit broker operation after
-backup, preview, and confirmation; it is not a firmware HTTP route.
+same query. Stale
+Discovery cleanup is an explicit broker operation after backup, preview, and
+confirmation; it is not a firmware HTTP route.
 
 All observed routes use unauthenticated HTTP GET. Keep gateway reachable only on a trusted LAN/VLAN.
 
 | Route | Client method | Risk |
 | --- | --- | --- |
-| `/`, `/status`, `/help`, `/test`, `/request` | read pages | low |
+| `/`, `/help`, `/test`, `/request` | read pages | low |
+| `/status` | status page; asks PIC for firmware version over UART | medium |
 | `/devicename` | list/save device | medium |
-| `/mqttdevices?request=query` | list devices | low |
+| `/mqttdevices?request=query` | list devices; reads position data from the PIC over UART for cover types 9/19 | medium |
 | `/mqttdevices?request=prepare,start,stop,resend` | PIC learn mode, asynchronous table import, stop/save, Discovery republish | medium |
 | `/mqttdevices?request=clear` | erase census | destructive |
 | `/mqttcfg` | broker settings: `broker`, `port`, `user`, `pswd`, `dom`, `dopt`, `log`, `persistence`, `alexa`; GET includes password | secret/high |
@@ -24,6 +26,10 @@ All observed routes use unauthenticated HTTP GET. Keep gateway reachable only on
 | `/picprog?program=T,Y` | test/flash PIC | destructive for `Y` |
 
 `/scan` intentionally has no client method: firmware can reveal stored Wi-Fi data. `/gate` exposes only typed raw-telegram parameters (`type`, `from`, `to`, `cmd`, `resp`); no generic request proxy exists.
+
+The integration's status and Device Manager displays use cached data. Existing
+coordinator polling and manual synchronization routes continue to contact the
+gateway and PIC as before.
 
 `/request` is an HTML form for sending `/gate` commands; it is not a received
 message viewer. The `log` field in `/mqttcfg` is stored by firmware, but its
