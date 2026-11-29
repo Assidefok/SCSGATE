@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.5.0](https://github.com/Assidefok/SCSGATE/compare/v0.4.3...v0.5.0) (2026-11-29)
+
+
+### Features
+
+* show cached SCSGATE status in Home Assistant ([#30](https://github.com/Assidefok/SCSGATE/issues/30)) ([c90d518](https://github.com/Assidefok/SCSGATE/commit/c90d518090ff5a52b58fd3ab3831b82cdc3906ee))
+
 ## [0.4.3](https://github.com/Assidefok/SCSGATE/compare/v0.4.2...v0.4.3) (2026-10-25)
 
 
