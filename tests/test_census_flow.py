@@ -40,6 +40,115 @@ async def test_device_query_returns_one_visible_line_per_device(monkeypatch) -> 
     ]
 
 
+async def test_status_refresh_displays_gateway_health_without_identifiers(
+    monkeypatch,
+) -> None:
+    status = SimpleNamespace(
+        host="192.168.1.10",
+        mac="AA:BB:CC:DD:EE:FF",
+        firmware_esp="7.004",
+        firmware_pic="2.1",
+        rssi=0,
+        mqtt_connected=False,
+        device_count=0,
+    )
+    get_status = AsyncMock(side_effect=AssertionError("must use cached status"))
+    monkeypatch.setattr(ScsGateOptionsFlow, "_status", get_status)
+    flow = ScsGateOptionsFlow()
+    entry = SimpleNamespace(entry_id="entry", options={})
+    coordinator = SimpleNamespace(data=status, last_update_success=True)
+    flow.hass = SimpleNamespace(
+        data={"scsgate": {"entry": SimpleNamespace(coordinator=coordinator)}},
+        config_entries=SimpleNamespace(async_get_known_entry=lambda _entry_id: entry),
+    )
+    flow.handler = "entry"
+
+    result = await flow.async_step_status({"refresh": True})
+
+    assert result["step_id"] == "status_results"
+    placeholders = result["description_placeholders"]
+    assert placeholders == {
+        "firmware_esp": "7.004",
+        "firmware_pic": "2.1",
+        "rssi": "0 dBm",
+        "mqtt_connected": "false",
+        "device_count": "0",
+        "poll_status": "true",
+    }
+    assert "192.168" not in str(placeholders)
+    assert "AA:BB" not in str(placeholders)
+    assert "done" in result["data_schema"]({"done": True})
+    get_status.assert_not_awaited()
+
+
+async def test_device_manager_inventory_is_read_only(monkeypatch) -> None:
+    client = SimpleNamespace(
+        async_query_devices=AsyncMock(),
+        async_mqtt_devices=AsyncMock(),
+    )
+    manager = SimpleNamespace(
+        inventory=[
+            SimpleNamespace(
+                bus_id="24",
+                device_type=1,
+                name="Kitchen",
+                component="light",
+                entity_id="light.kitchen",
+                health="available",
+            )
+        ],
+        async_sync=AsyncMock(),
+    )
+    monkeypatch.setattr(ScsGateOptionsFlow, "_client", property(lambda _flow: client))
+    flow = ScsGateOptionsFlow()
+    entry = SimpleNamespace(entry_id="entry", options={})
+    flow.hass = SimpleNamespace(
+        data={"scsgate": {"entry": SimpleNamespace(device_manager=manager)}},
+        config_entries=SimpleNamespace(async_get_known_entry=lambda _entry_id: entry),
+    )
+    flow.handler = "entry"
+
+    result = await flow.async_step_device_manager()
+
+    assert result["step_id"] == "device_manager"
+    assert "Kitchen" in result["description_placeholders"]["devices"]
+    client.async_query_devices.assert_not_awaited()
+    client.async_mqtt_devices.assert_not_awaited()
+    manager.async_sync.assert_not_awaited()
+
+
+async def test_disabled_device_manager_shows_unavailable_without_gateway_calls(
+    monkeypatch,
+) -> None:
+    client = SimpleNamespace(
+        async_query_devices=AsyncMock(),
+        async_mqtt_devices=AsyncMock(),
+    )
+    monkeypatch.setattr(ScsGateOptionsFlow, "_client", property(lambda _flow: client))
+    flow = ScsGateOptionsFlow()
+    entry = SimpleNamespace(entry_id="entry", options={})
+    flow.hass = SimpleNamespace(
+        data={"scsgate": {"entry": SimpleNamespace(device_manager=None)}},
+        config_entries=SimpleNamespace(async_get_known_entry=lambda _entry_id: entry),
+    )
+    flow.handler = "entry"
+
+    result = await flow.async_step_device_manager()
+
+    assert result["errors"] == {"base": "manager_unavailable"}
+    client.async_query_devices.assert_not_awaited()
+    client.async_mqtt_devices.assert_not_awaited()
+
+    sync = await flow.async_step_device_manager({"action": "sync"})
+    repair = await flow.async_step_device_manager({"action": "repair"})
+    direct_repair = await flow.async_step_repair_preview()
+    assert sync["errors"] == {"base": "manager_unavailable"}
+    assert repair["errors"] == {"base": "manager_unavailable"}
+    assert direct_repair["step_id"] == "device_manager"
+    assert direct_repair["errors"] == {"base": "manager_unavailable"}
+    assert "devices" in direct_repair["description_placeholders"]
+
+
 async def test_device_menu_exposes_general_and_cover_discovery() -> None:
     result = await ScsGateOptionsFlow().async_step_devices()
 

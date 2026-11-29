@@ -41,10 +41,8 @@ class ScsGateCoordinator(DataUpdateCoordinator[Any]):
             logger=_LOGGER,
             name=DOMAIN,
             update_interval=timedelta(seconds=interval),
+            config_entry=entry,
         )
-        # DataUpdateCoordinator initializes this attribute itself; assign the
-        # owning entry afterwards so current Home Assistant cannot reset it.
-        self.config_entry = entry
 
     async def _async_update_data(self) -> Any:
         """Read status through the protocol client's stable public method."""
