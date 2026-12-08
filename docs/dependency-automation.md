@@ -13,8 +13,9 @@ each user's notification and subscription settings.
 
 Native GitHub auto-merge is enabled
 only for verified same-repository Dependabot minor and patch updates targeting
-`main`. Major updates require manual review. No PR code runs in the privileged
-workflow.
+`main`. Major updates require manual review. The workflow scans open PRs twice
+an hour from the default branch, after checking the signed Dependabot commit and
+its immutable head SHA. It never checks out or executes PR code or artifacts.
 
 ## Repository prerequisites
 

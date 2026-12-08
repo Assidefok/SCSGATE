@@ -35,8 +35,9 @@ updates:
           - minor
           - patch
     ignore:
-      # pytest-homeassistant-custom-component pins the compatible pytest release.
+      # Update these pins in step with pytest-homeassistant-custom-component.
       - dependency-name: pytest
+      - dependency-name: pytest-asyncio
     labels:
       - dependencies
       - tests

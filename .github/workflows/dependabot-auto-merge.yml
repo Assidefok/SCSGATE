@@ -1,76 +1,91 @@
 name: Dependabot auto-merge
 
-# This workflow only reads PR metadata. Never check out or run PR code here.
+# Runs only trusted default-branch code. No checkout, PR code or artifacts.
 on:
-  pull_request_target:
-    types: [opened, reopened, synchronize, ready_for_review]
+  schedule:
+    - cron: "11,41 * * * *"
+  workflow_dispatch:
 
-permissions:
-  contents: read
+permissions: {}
+
+concurrency:
+  group: dependabot-auto-merge
+  cancel-in-progress: false
 
 jobs:
   auto-merge:
-    if: >-
-      github.event.pull_request.user.login == 'dependabot[bot]' &&
-      github.event.pull_request.head.repo.full_name == github.repository &&
-      github.event.pull_request.base.ref == 'main' &&
-      !github.event.pull_request.draft
+    if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     timeout-minutes: 5
-    permissions:
-      contents: read
-      pull-requests: read
     steps:
-      - name: Check automation credential availability
-        id: credential
-        env:
-          AUTOMATION_TOKEN: ${{ secrets.AUTOMATION_TOKEN }}
-        run: |
-          if [ -n "$AUTOMATION_TOKEN" ]; then
-            echo 'configured=true' >> "$GITHUB_OUTPUT"
-          else
-            echo 'configured=false' >> "$GITHUB_OUTPUT"
-            echo '::warning::Auto-merge is inactive: configure AUTOMATION_TOKEN; see docs/dependency-automation.md. PRs still require review and CI.'
-          fi
-
-      - name: Read verified Dependabot metadata
-        if: steps.credential.outputs.configured == 'true'
-        id: metadata
-        uses: dependabot/fetch-metadata@25dd0e34f4fe68f24cc83900b1fe3fe149efef98 # v3.1.0
-        with:
-          github-token: ${{ secrets.GITHUB_TOKEN }}
-
-      # A dedicated token preserves push/release triggers after the merge.
-      # main uses classic protection; additional rulesets still apply at merge time.
-      - name: Require protected CI and review before enabling auto-merge
-        if: >-
-          steps.credential.outputs.configured == 'true' &&
-          (steps.metadata.outputs.update-type == 'version-update:semver-minor' ||
-          steps.metadata.outputs.update-type == 'version-update:semver-patch')
+      - name: Queue verified Dependabot updates under existing branch protection
         env:
           GH_TOKEN: ${{ secrets.AUTOMATION_TOKEN }}
           GH_REPO: ${{ github.repository }}
-          REQUIRED_CHECKS: '["tests","hassfest","hacs","pull-request-title"]'
+        shell: bash
         run: |
-          gh api "repos/$GH_REPO/branches/main/protection" | jq -e --argjson required "$REQUIRED_CHECKS" '
+          set -euo pipefail
+
+          if [[ -z "$GH_TOKEN" ]]; then
+            echo '::warning::Auto-merge is inactive: AUTOMATION_TOKEN is not configured.'
+            exit 0
+          fi
+
+          candidates=$(gh api --paginate "repos/$GH_REPO/pulls?state=open&base=main&per_page=100" --jq '
+            .[] | select(
+              .user.login == "dependabot[bot]" and .user.id == 49699333 and
+              .head.repo.full_name == .base.repo.full_name and
+              (.head.ref | startswith("dependabot/")) and
+              .base.ref == "main" and .draft == false and .auto_merge == null
+            ) | [.number, .head.sha] | @tsv')
+          [[ -n "$candidates" ]] || exit 0
+
+          gh api "repos/$GH_REPO/branches/main/protection" | jq -e '
             .required_status_checks as $status |
             (($status.contexts // []) + [$status.checks[]?.context] | unique) as $configured |
-            all($required[]; . as $check | $configured | index($check) != null) and
+            all(["tests","hassfest","hacs","pull-request-title"][]; . as $check | $configured | index($check) != null) and
             ($status.strict == true) and
             (.required_pull_request_reviews.required_approving_review_count >= 1) and
             (.required_pull_request_reviews.dismiss_stale_reviews == true) and
             (.required_conversation_resolution.enabled == true) and
             (.enforce_admins.enabled == true)
-          '
+          ' >/dev/null
 
-      - name: Enable auto-merge for minor and patch updates
-        if: >-
-          steps.credential.outputs.configured == 'true' &&
-          (steps.metadata.outputs.update-type == 'version-update:semver-minor' ||
-          steps.metadata.outputs.update-type == 'version-update:semver-patch')
-        env:
-          GH_TOKEN: ${{ secrets.AUTOMATION_TOKEN }}
-          GH_REPO: ${{ github.repository }}
-          PR_URL: ${{ github.event.pull_request.html_url }}
-          PR_HEAD: ${{ github.event.pull_request.head.sha }}
-        run: gh pr merge --auto --squash --match-head-commit "$PR_HEAD" "$PR_URL"
+          fail=0
+          while IFS=$'\t' read -r number head; do
+            [[ "$number" =~ ^[0-9]+$ && "$head" =~ ^[0-9a-f]{40}$ ]] || exit 1
+            if ! commits=$(gh api "repos/$GH_REPO/pulls/$number/commits?per_page=2"); then
+              fail=1
+              continue
+            fi
+            if ! jq -e --arg head "$head" '
+              length == 1 and .[0].sha == $head and
+              .[0].author.login == "dependabot[bot]" and .[0].author.id == 49699333 and
+              .[0].commit.verification.verified == true
+            ' <<< "$commits" >/dev/null; then
+              echo "PR #$number skipped: not a single verified Dependabot commit at the expected head."
+              continue
+            fi
+
+            # Read only the signed commit's metadata, never editable PR text.
+            if ! jq -er '.[0].commit.message' <<< "$commits" | awk '
+              /^---$/ { block=0; next }
+              /^updated-dependencies:$/ { block=1; next }
+              /^\.\.\.$/ && block { closed=1; block=0; next }
+              block && /^- dependency-name: / { dependencies++ }
+              block && /^  update-type: / {
+                updates++
+                if ($2 != "version-update:semver-minor" && $2 != "version-update:semver-patch") bad=1
+              }
+              END { exit !(closed && dependencies > 0 && updates == dependencies && !bad) }
+            '; then
+              echo "PR #$number skipped: not exclusively verified minor or patch updates."
+              continue
+            fi
+
+            # Do not bypass approvals or checks; GitHub waits for both.
+            if ! gh pr merge "$number" --repo "$GH_REPO" --auto --squash --match-head-commit "$head"; then
+              fail=1
+            fi
+          done <<< "$candidates"
+          exit "$fail"
