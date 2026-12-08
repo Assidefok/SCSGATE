@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.5.1](https://github.com/Assidefok/SCSGATE/compare/v0.5.0...v0.5.1) (2026-12-08)
+
+
+### Bug Fixes
+
+* **ci:** restore protected Dependabot auto-merge ([#33](https://github.com/Assidefok/SCSGATE/issues/33)) ([a3fef35](https://github.com/Assidefok/SCSGATE/commit/a3fef3518855a9cd862635c908cdb5eb215d8eed))
+
 ## [0.5.0](https://github.com/Assidefok/SCSGATE/compare/v0.4.3...v0.5.0) (2026-11-29)
 
 
