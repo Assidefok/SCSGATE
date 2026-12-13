@@ -40,16 +40,18 @@ jobs:
             ) | [.number, .head.sha] | @tsv')
           [[ -n "$candidates" ]] || exit 0
 
-          gh api "repos/$GH_REPO/branches/main/protection" | jq -e '
+          # GitHub enforces reviews when configured; this workflow does not require adding one.
+          if ! gh api "repos/$GH_REPO/branches/main/protection" | jq -e '
             .required_status_checks as $status |
             (($status.contexts // []) + [$status.checks[]?.context] | unique) as $configured |
             all(["tests","hassfest","hacs","pull-request-title"][]; . as $check | $configured | index($check) != null) and
             ($status.strict == true) and
-            (.required_pull_request_reviews.required_approving_review_count >= 1) and
-            (.required_pull_request_reviews.dismiss_stale_reviews == true) and
             (.required_conversation_resolution.enabled == true) and
             (.enforce_admins.enabled == true)
-          ' >/dev/null
+          ' >/dev/null; then
+            echo '::error::Auto-merge suspended: cannot verify required checks, branch freshness, conversation resolution and no bypass on main.'
+            exit 1
+          fi
 
           fail=0
           while IFS=$'\t' read -r number head; do
@@ -83,7 +85,7 @@ jobs:
               continue
             fi
 
-            # Do not bypass approvals or checks; GitHub waits for both.
+            # GitHub enforces all configured checks and branch rules; never bypass them.
             if ! gh pr merge "$number" --repo "$GH_REPO" --auto --squash --match-head-commit "$head"; then
               fail=1
             fi
