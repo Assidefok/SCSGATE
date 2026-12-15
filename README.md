@@ -26,6 +26,8 @@ setup, diagnostics, device census, and guarded HTTP administration.
 
 ## Install and configure
 
+[![Open SCSGATE in Home Assistant](https://my.home-assistant.io/badges/hacs_repository.svg)](https://my.home-assistant.io/redirect/hacs_repository/?owner=Assidefok&repository=SCSGATE&category=integration)
+
 The integration UI is available in English (default), Catalan, Spanish, and
 Italian.
 
