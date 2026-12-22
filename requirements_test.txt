@@ -2,5 +2,8 @@ pytest==9.0.3
 pytest-asyncio==1.4.0
 pytest-cov==7.1.0
 pytest-homeassistant-custom-component==0.13.375
+# HA 2026.10 test stack still patches habluetooth.util.recover_adapter.
+# Keep the known-compatible version until the test plugin supports habluetooth 10.
+habluetooth==9.0.0
 ruff==0.17.7
 
