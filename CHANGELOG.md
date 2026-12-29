@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.5.2](https://github.com/Assidefok/SCSGATE/compare/v0.5.1...v0.5.2) (2026-12-29)
+
+
+### Bug Fixes
+
+* comply with Home Assistant brand image requirements ([#43](https://github.com/Assidefok/SCSGATE/issues/43)) ([723dae4](https://github.com/Assidefok/SCSGATE/commit/723dae485135a4d96e6c8899f3d62b5b34ba4350))
+
 ## [0.5.1](https://github.com/Assidefok/SCSGATE/compare/v0.5.0...v0.5.1) (2026-12-08)
 
 
