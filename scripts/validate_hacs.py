@@ -107,6 +107,22 @@ def main() -> None:
     validate_png(ROOT / "brand" / "icon.png")
     validate_png(integration / "brand" / "icon.png", 256)
     validate_png(integration / "brand" / "icon@2x.png", 512)
+
+    # Home Assistant only accepts these filenames in an integration brand folder.
+    allowed_brand_images = {
+        "icon.png",
+        "icon@2x.png",
+        "logo.png",
+        "logo@2x.png",
+        "dark_icon.png",
+        "dark_icon@2x.png",
+        "dark_logo.png",
+        "dark_logo@2x.png",
+    }
+    for asset in sorted((integration / "brand").iterdir()):
+        if not asset.is_file() or asset.name not in allowed_brand_images:
+            fail(f"unsupported integration brand image: {asset.relative_to(ROOT)}")
+
     print(f"HACS package structure valid for SCSGATE {version}")
 
 
