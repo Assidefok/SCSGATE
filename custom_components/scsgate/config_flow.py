@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import ipaddress
 import logging
+import re
 from collections.abc import Awaitable, Mapping
 from datetime import UTC, datetime
 from itertools import count
@@ -14,7 +15,7 @@ import voluptuous as vol
 from homeassistant import config_entries
 from homeassistant.const import CONF_HOST, CONF_PORT
 from homeassistant.core import callback
-from homeassistant.data_entry_flow import FlowResult
+from homeassistant.data_entry_flow import AbortFlow, FlowResult
 from homeassistant.helpers import selector
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
 
@@ -50,6 +51,8 @@ DEFAULT_PORT = 80
 DEFAULT_SCAN_INTERVAL = 300
 DEVICE_TYPES = {1, 3, 4, 8, 9, 11, 14, 18, 19}
 COVER_DEVICE_TYPES = frozenset({8, 9, 18, 19})
+PERCENTAGE_COVER_TYPES = frozenset({9, 19})
+GATEWAY_ERRORS = (GatewayConnectionError, GatewayResponseError, GatewayValidationError)
 DEVICE_TYPE_LABELS = {
     1: "switch/light",
     3: "dimmer",
@@ -63,6 +66,15 @@ DEVICE_TYPE_LABELS = {
 }
 _LOGGER = logging.getLogger(__name__)
 _ADMIN_OPERATION_COUNTER = count(1)
+
+
+def _gateway_error_key(error: Exception) -> str:
+    """Map expected gateway failures to translated, secret-free messages."""
+    if isinstance(error, GatewayValidationError):
+        return "invalid_gateway_values"
+    if isinstance(error, GatewayResponseError):
+        return "invalid_gateway_response"
+    return "cannot_connect"
 
 
 def _field(value: Any, name: str, default: Any = None) -> Any:
@@ -190,6 +202,8 @@ class ScsGateConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                             title=f"SCSGATE {str(mac).upper() if mac else host}",
                             data={CONF_HOST: host, CONF_PORT: user_input[CONF_PORT]},
                         )
+                except AbortFlow:
+                    raise
                 except GatewayConnectionError:
                     errors["base"] = "cannot_connect"
                 except (
@@ -222,6 +236,8 @@ class ScsGateOptionsFlow(config_entries.OptionsFlow):
 
     def __init__(self) -> None:
         self._pending: dict[str, Any] = {}
+        self._editing_device: GatewayDevice | None = None
+        self._editing_mode: str | None = None
         self._census_devices: list[GatewayDevice] = []
         self._census_baseline_devices: list[GatewayDevice] = []
         self._census_baseline_loaded = False
@@ -409,29 +425,44 @@ class ScsGateOptionsFlow(config_entries.OptionsFlow):
             },
         )
 
-    def _device_schema(self, *, include_resend: bool = True) -> vol.Schema:
-        fields: dict[vol.Marker, Any] = {
-            vol.Required("busid"): vol.All(str, vol.Match(r"^[0-9A-Fa-f]{2}$")),
-            vol.Required("type"): vol.All(vol.Coerce(int), vol.In(DEVICE_TYPES)),
-            vol.Required("devname"): vol.All(str, vol.Length(min=1, max=64)),
-            vol.Optional("maxpos", default=100): vol.All(
-                vol.Coerce(int), vol.Range(min=0, max=10000)
-            ),
-        }
+    def _device_schema(
+        self,
+        *,
+        include_resend: bool = True,
+        device: GatewayDevice | None = None,
+    ) -> vol.Schema:
+        fields: dict[vol.Marker, Any] = {}
+        if device is None:
+            fields[vol.Required("busid")] = vol.All(str, vol.Match(r"^[0-9A-Fa-f]{2}$"))
+            type_field = vol.Required("type")
+            name_field = vol.Required("devname")
+            maxpos_field = vol.Optional("maxpos", default=100)
+        else:
+            type_field = vol.Required("type", default=device.type)
+            name = _safe_device_name(device.name)
+            name_field = vol.Required("devname", **({"default": name} if name else {}))
+            maxpos_field = vol.Optional(
+                "maxpos",
+                **({"default": device.maxpos} if device.maxpos is not None else {}),
+            )
+        fields[type_field] = vol.All(vol.Coerce(int), vol.In(DEVICE_TYPES))
+        fields[name_field] = vol.All(str, vol.Length(min=1, max=64))
+        fields[maxpos_field] = vol.All(vol.Coerce(int), vol.Range(min=0, max=10000))
         if include_resend:
             fields[vol.Required("resend", default=True)] = bool
-        fields[vol.Optional("type1_mode", default="switch")] = vol.In(
-            ["switch", "light"]
-        )
+        mode = (self._editing_mode or "switch") if device is not None else "switch"
+        fields[vol.Optional("type1_mode", default=mode)] = vol.In(["switch", "light"])
         return vol.Schema(fields)
 
-    async def _save_device(self, user_input: dict[str, Any]) -> FlowResult:
+    async def _save_device(
+        self, user_input: dict[str, Any], *, step_id: str = "device_add"
+    ) -> FlowResult:
         try:
             await self._client.async_update_device(
                 user_input["busid"],
                 device_type=user_input["type"],
                 name=user_input["devname"],
-                max_position=user_input["maxpos"],
+                max_position=user_input.get("maxpos"),
             )
             if user_input["resend"]:
                 await self._client.async_mqtt_devices("resend")
@@ -446,11 +477,12 @@ class ScsGateOptionsFlow(config_entries.OptionsFlow):
                 manager.set_type_overrides(overrides)
                 await manager.async_sync("device_edit")
             return self._finish({CONF_TYPE_OVERRIDES: overrides})
-        except GatewayConnectionError:
+        except GATEWAY_ERRORS as err:
+            errors = {"base": _gateway_error_key(err)}
+            if step_id == "device_edit_details":
+                return self._device_edit_form(errors)
             return self.async_show_form(
-                step_id="device_add",
-                data_schema=self._device_schema(),
-                errors={"base": "cannot_connect"},
+                step_id=step_id, data_schema=self._device_schema(), errors=errors
             )
 
     async def async_step_device_add(
@@ -462,14 +494,119 @@ class ScsGateOptionsFlow(config_entries.OptionsFlow):
             step_id="device_add", data_schema=self._device_schema()
         )
 
+    async def _read_edit_devices(self) -> list[GatewayDevice]:
+        """Wait for a complete live table, including percentage cover calibration."""
+        for _ in range(10):
+            complete, devices = await self._client.async_query_devices_with_state()
+            if complete:
+                return devices
+            await asyncio.sleep(0.25)
+        raise GatewayResponseError("Device table query did not complete")
+
+    def _current_type1_mode(self, bus_id: str) -> str:
+        overrides = self.config_entry.options.get(CONF_TYPE_OVERRIDES, {})
+        return overrides.get(bus_id.upper(), "switch")
+
+    @staticmethod
+    def _editable_device(device: GatewayDevice) -> bool:
+        return bool(
+            re.fullmatch(r"[0-9A-Fa-f]{2}", device.bus_id)
+            and device.type in DEVICE_TYPES
+            and (device.maxpos is None or 0 <= device.maxpos <= 10000)
+            and (device.type not in PERCENTAGE_COVER_TYPES or device.maxpos is not None)
+        )
+
+    def _device_edit_form(self, errors: dict[str, str] | None = None) -> FlowResult:
+        assert self._editing_device is not None
+        return self.async_show_form(
+            step_id="device_edit_details",
+            data_schema=self._device_schema(device=self._editing_device),
+            errors=errors or {},
+            description_placeholders={"busid": self._editing_device.bus_id.upper()},
+        )
+
     async def async_step_device_edit(
         self, user_input: dict[str, Any] | None = None
     ) -> FlowResult:
-        if user_input is not None:
-            return await self._save_device(user_input)
+        """Choose a device before exposing any editable values."""
+        self._editing_device = None
+        self._editing_mode = None
+        errors: dict[str, str] = {}
+        fields: dict[vol.Marker, Any] = {}
+        try:
+            devices = await self._read_edit_devices()
+            # Duplicate IDs are ambiguous; never select one arbitrarily.
+            counts: dict[str, int] = {}
+            for device in devices:
+                bus_id = device.bus_id.upper()
+                counts[bus_id] = counts.get(bus_id, 0) + 1
+            by_id = {
+                device.bus_id.upper(): device
+                for device in devices
+                if counts[device.bus_id.upper()] == 1 and self._editable_device(device)
+            }
+            if user_input and "busid" in user_input:
+                device = by_id.get(user_input["busid"].upper())
+                if device is not None:
+                    self._editing_device = device
+                    self._editing_mode = self._current_type1_mode(device.bus_id)
+                    return self._device_edit_form()
+                errors["base"] = "device_unavailable"
+            if by_id:
+                fields[vol.Required("busid")] = selector.SelectSelector(
+                    selector.SelectSelectorConfig(
+                        options=[
+                            selector.SelectOptionDict(
+                                value=bus_id,
+                                label=f"{bus_id} — {_safe_device_name(device.name)}"
+                                f" ({device.type})",
+                            )
+                            for bus_id, device in sorted(by_id.items())
+                        ]
+                    )
+                )
+            else:
+                errors["base"] = "device_unavailable"
+        except GATEWAY_ERRORS as err:
+            errors["base"] = _gateway_error_key(err)
         return self.async_show_form(
-            step_id="device_edit", data_schema=self._device_schema()
+            step_id="device_edit", data_schema=vol.Schema(fields), errors=errors
         )
+
+    async def async_step_device_edit_details(
+        self, user_input: dict[str, Any] | None = None
+    ) -> FlowResult:
+        """Refresh and compare the selected record before sending a write."""
+        device = self._editing_device
+        if device is None:
+            return await self.async_step_device_edit()
+        if user_input is None:
+            return self._device_edit_form()
+        try:
+            matches = [
+                current
+                for current in await self._read_edit_devices()
+                if current.bus_id.upper() == device.bus_id.upper()
+            ]
+        except GATEWAY_ERRORS as err:
+            return self._device_edit_form({"base": _gateway_error_key(err)})
+        if len(matches) != 1 or not self._editable_device(matches[0]):
+            return self._device_edit_form({"base": "device_unavailable"})
+        current = matches[0]
+        current_mode = self._current_type1_mode(device.bus_id)
+        if current != device or current_mode != self._editing_mode:
+            self._editing_device = current
+            self._editing_mode = current_mode
+            return self._device_edit_form({"base": "device_changed"})
+
+        # A non-percentage device may not report a position; omit rather than
+        # inventing a value. Moving to a percentage type requires calibration.
+        values = {**user_input, "busid": device.bus_id.upper()}
+        values.setdefault("maxpos", device.maxpos)
+        values.setdefault("type1_mode", current_mode)
+        if values["type"] in PERCENTAGE_COVER_TYPES and values["maxpos"] is None:
+            return self._device_edit_form({"maxpos": "invalid_gateway_values"})
+        return await self._save_device(values, step_id="device_edit_details")
 
     async def async_step_census(
         self, user_input: dict[str, Any] | None = None
@@ -975,11 +1112,12 @@ class ScsGateOptionsFlow(config_entries.OptionsFlow):
                     alexa=user_input["alexa"],
                 )
                 return self._finish()
-            except GatewayConnectionError:
+            except GATEWAY_ERRORS as err:
                 return self.async_show_form(
                     step_id="mqtt",
                     data_schema=self._mqtt_schema(),
-                    errors={"base": "cannot_connect"},
+                    errors={"base": _gateway_error_key(err)},
+                    description_placeholders={"warning": "GET HTTP without TLS"},
                 )
         return self.async_show_form(
             step_id="mqtt",
@@ -995,7 +1133,9 @@ class ScsGateOptionsFlow(config_entries.OptionsFlow):
                     vol.Coerce(int), vol.Range(min=1, max=65535)
                 ),
                 vol.Optional("username", default=""): str,
-                vol.Optional("password", default=""): str,
+                vol.Optional("password", default=""): selector.TextSelector(
+                    selector.TextSelectorConfig(type=selector.TextSelectorType.PASSWORD)
+                ),
                 vol.Optional("domain", default="h"): str,
                 vol.Optional("discovery_options", default=""): str,
                 vol.Optional("log", default=False): bool,
@@ -1007,31 +1147,34 @@ class ScsGateOptionsFlow(config_entries.OptionsFlow):
     async def async_step_network(
         self, user_input: dict[str, Any] | None = None
     ) -> FlowResult:
+        errors: dict[str, str] = {}
         if user_input is not None:
-            identifier = self._identifier(await self._status())
-            if user_input.pop("confirm_mac").upper() != identifier:
-                return self.async_show_form(
-                    step_id="network",
-                    data_schema=self._network_schema(),
-                    errors={"confirm_mac": "confirmation_required"},
-                )
-            await self._client.async_configure_network(
-                ssid=user_input["ssid"],
-                password=user_input["password"],
-                ip=user_input["ip"],
-                gateway=user_input["gateway"],
-                udp_port=user_input["udp_port"],
-            )
-            return self._finish()
+            try:
+                identifier = self._identifier(await self._status())
+                if user_input["confirm_mac"].upper() != identifier:
+                    errors["confirm_mac"] = "confirmation_required"
+                else:
+                    await self._client.async_configure_network(
+                        ssid=user_input["ssid"],
+                        password=user_input["password"],
+                        ip=user_input["ip"],
+                        gateway=user_input["gateway"],
+                        udp_port=user_input["udp_port"],
+                    )
+                    return self._finish()
+            except GATEWAY_ERRORS as err:
+                errors["base"] = _gateway_error_key(err)
         return self.async_show_form(
-            step_id="network", data_schema=self._network_schema()
+            step_id="network", data_schema=self._network_schema(), errors=errors
         )
 
     def _network_schema(self) -> vol.Schema:
         return vol.Schema(
             {
                 vol.Required("ssid"): str,
-                vol.Optional("password", default=""): str,
+                vol.Optional("password", default=""): selector.TextSelector(
+                    selector.TextSelectorConfig(type=selector.TextSelectorType.PASSWORD)
+                ),
                 vol.Required("ip"): str,
                 vol.Required("gateway"): str,
                 vol.Required("udp_port", default=1883): vol.All(
@@ -1114,21 +1257,17 @@ class ScsGateOptionsFlow(config_entries.OptionsFlow):
     async def async_step_reset_advanced(
         self, user_input: dict[str, Any] | None = None
     ) -> FlowResult:
+        errors: dict[str, str] = {}
         if user_input is not None:
-            identifier = self._identifier(await self._status())
-            if user_input["confirm_mac"].upper() != identifier:
-                return self.async_show_form(
-                    step_id="reset_advanced",
-                    data_schema=vol.Schema(
-                        {
-                            vol.Required("device"): vol.In(["esp", "pic", "all"]),
-                            vol.Required("confirm_mac"): str,
-                        }
-                    ),
-                    errors={"confirm_mac": "confirmation_required"},
-                )
-            await self._client.async_reset(user_input["device"])
-            return self._finish()
+            try:
+                identifier = self._identifier(await self._status())
+                if user_input["confirm_mac"].upper() != identifier:
+                    errors["confirm_mac"] = "confirmation_required"
+                else:
+                    await self._client.async_reset(user_input["device"])
+                    return self._finish()
+            except GATEWAY_ERRORS as err:
+                errors["base"] = _gateway_error_key(err)
         return self.async_show_form(
             step_id="reset_advanced",
             data_schema=vol.Schema(
@@ -1137,6 +1276,7 @@ class ScsGateOptionsFlow(config_entries.OptionsFlow):
                     vol.Required("confirm_mac"): str,
                 }
             ),
+            errors=errors,
         )
 
     async def async_step_picprog_test(
@@ -1147,42 +1287,52 @@ class ScsGateOptionsFlow(config_entries.OptionsFlow):
     async def async_step_picprog_flash(
         self, user_input: dict[str, Any] | None = None
     ) -> FlowResult:
+        errors: dict[str, str] = {}
         if user_input is not None:
-            identifier = self._identifier(await self._status())
-            if user_input["confirm"].upper() != f"FLASH {identifier}":
-                return self.async_show_form(
-                    step_id="picprog_flash",
-                    data_schema=vol.Schema({vol.Required("confirm"): str}),
-                    errors={"confirm": "confirmation_required"},
-                )
-            await self._client.async_pic_program("Y")
-            return self._finish()
+            try:
+                identifier = self._identifier(await self._status())
+                if user_input["confirm"].upper() != f"FLASH {identifier}":
+                    errors["confirm"] = "confirmation_required"
+                else:
+                    await self._client.async_pic_program("Y")
+                    return self._finish()
+            except GATEWAY_ERRORS as err:
+                errors["base"] = _gateway_error_key(err)
         return self.async_show_form(
             step_id="picprog_flash",
             data_schema=vol.Schema({vol.Required("confirm"): str}),
+            errors=errors,
         )
 
     async def async_step_danger(
         self, user_input: dict[str, Any] | None = None
     ) -> FlowResult:
+        errors: dict[str, str] = {}
         if user_input is not None:
-            status = await self._status()
-            identifier = self._identifier(status)
-            if user_input["confirm"].upper() != f"CLEAR {identifier}":
-                return self.async_show_form(
-                    step_id="danger",
-                    data_schema=vol.Schema({vol.Required("confirm"): str}),
-                    errors={"confirm": "confirmation_required"},
-                )
-            devices = await self._client.async_query_devices()
-            self._pending["options"] = {CONF_LAST_SNAPSHOT: str(devices)[:4096]}
-            await self._client.async_mqtt_devices("clear")
-            await self._client.async_mqtt_devices("prepare")
-            self._census_active = True
-            self._schedule_census_cleanup()
-            return await self.async_step_census_start()
+            try:
+                status = await self._status()
+                identifier = self._identifier(status)
+                if user_input["confirm"].upper() != f"CLEAR {identifier}":
+                    errors["confirm"] = "confirmation_required"
+                else:
+                    devices = await self._client.async_query_devices()
+                    self._pending.setdefault("options", {}).setdefault(
+                        CONF_LAST_SNAPSHOT, str(devices)[:4096]
+                    )
+                    await self._client.async_mqtt_devices("clear")
+                    # An interrupted prepare may have executed on the gateway.
+                    self._census_active = True
+                    await self._client.async_mqtt_devices("prepare")
+                    self._schedule_census_cleanup()
+                    return await self.async_step_census_start()
+            except GATEWAY_ERRORS as err:
+                if self._census_active and not await self._stop_census_best_effort():
+                    return self._census_recovery_error()
+                errors["base"] = _gateway_error_key(err)
         return self.async_show_form(
-            step_id="danger", data_schema=vol.Schema({vol.Required("confirm"): str})
+            step_id="danger",
+            data_schema=vol.Schema({vol.Required("confirm"): str}),
+            errors=errors,
         )
 
     async def async_step_advanced(
