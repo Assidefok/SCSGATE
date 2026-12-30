@@ -46,3 +46,12 @@ instructions while still preserving and presenting the complete global result.
 The integration caps callback strings at 97 visible characters. Firmware starts
 the callback at EEPROM offset 102 and the next field at 200, so the apparent
 128-character web form can overwrite adjacent EEPROM fields.
+
+Editing a device first reads the complete live device table, then loads its
+current name, type, percentage-cover calibration (when applicable) and stored
+type-1 representation. Before any write, the record is read again. An
+unavailable, ambiguous, incomplete or changed record is not overwritten.
+For devices without a reported maximum position, the edit does not invent one;
+converting a device to percentage cover requires an explicit calibration value.
+Credential input is visually masked; it is still sent once using HTTP GET, not
+encrypted on the network.
