@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.5.3](https://github.com/Assidefok/SCSGATE/compare/v0.5.2...v0.5.3) (2026-12-30)
+
+
+### Bug Fixes
+
+* address HACS configuration flow review ([#45](https://github.com/Assidefok/SCSGATE/issues/45)) ([4430870](https://github.com/Assidefok/SCSGATE/commit/443087056d5ba66d3922c3a0b99de399d3c25c96))
+
 ## [0.5.2](https://github.com/Assidefok/SCSGATE/compare/v0.5.1...v0.5.2) (2026-12-29)
 
 
